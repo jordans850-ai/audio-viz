@@ -10,3 +10,8 @@ outputs/
 .env.local
 .DS_Store
 frontend/
+
+samples/
+*.wav
+*.part.mp4
+.pytest_cache/

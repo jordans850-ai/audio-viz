@@ -1,269 +1,247 @@
-/* ── Audio Visualizer AI — Frontend ────────────────────────────── */
+'use strict';
 
-// Session-based auth: the session cookie (viz_sid) is sent automatically
-// by the browser. No token handling needed in JS.
-function apiFetch(path, options = {}) {
-  return fetch('/api' + path, options);
+const $ = id => document.getElementById(id);
+const MODE_LABELS = {
+  'music-video': ['Music video', 'Letterboxed, cut like a film'],
+  rave: ['Rave visuals', 'Lasers, tunnels, LED walls'],
+  race: ['Night race', 'Nonstop driving, nitro on the drop'],
+  loop: ['Seamless loop', 'From a BPM, no track needed'],
+};
+const SHAPES = { '16:9': 'Wide 16:9', '9:16': 'Vertical 9:16', '1:1': 'Square 1:1', '4:5': 'Portrait 4:5', '21:9': 'Ultrawide 21:9' };
+const FINISHED = ['done', 'error', 'cancelled'];
+const pretty = s => s.replace(/[_-]/g, ' ').replace(/^./, c => c.toUpperCase());
+
+let options = null, job = null, timer = null, drawn = 0;
+
+function el(tag, props = {}, ...kids) {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids);
+  return n;
 }
-  { id: 'cosmic-space',       name: 'Cosmic Space',   desc: 'Stars, nebulae, deep space glow' },
-  { id: 'neon-cyberpunk',    name: 'Neon Cyberpunk', desc: 'Electric neon lines, dark city' },
-  { id: 'ocean-deep',        name: 'Ocean Deep',      desc: 'Deep blue waves, bioluminescence' },
-  { id: 'firestorm',         name: 'Firestorm',       desc: 'Fire, embers, intense heat' },
-  { id: 'geometric-minimal', name: 'Geometric',       desc: 'Clean shapes, minimal palette' },
-  { id: 'vaporwave',         name: 'Vaporwave',       desc: 'Retro synth aesthetic, pastels' },
-  { id: 'nature-forest',     name: 'Forest',          desc: 'Green leaves, organic motion' },
-  { id: 'dark-gothic',       name: 'Dark Gothic',     desc: 'Dark crystals, purple smoke' },
-  { id: 'retro-80s',         name: 'Retro 80s',       desc: 'Stars, synthwave glow' },
-  { id: 'abstract-particles',name: 'Particles',       desc: 'Chaotic glowing particles' },
-  { id: 'anime-style',       name: 'Anime Style',     desc: 'Sparkles, rings, Japanese aesthetic' },
-  { id: 'photo-realistic',   name: 'Light Rays',      desc: 'Cinematic light beams' },
-];
+const checked = name => document.querySelector(`input[name="${name}"]:checked`)?.value;
 
-const AI_ICON = '🤖'; // AI keyframe indicator
+async function api(path, init) {
+  const res = await fetch('/api' + path, init);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const d = body.detail;
+    const err = new Error(typeof d === 'string' ? d : Array.isArray(d) ? d.map(x => x.msg).join('. ') : `The server returned an error (${res.status}).`);
+    err.status = res.status;
+    throw err;
+  }
+  return body;
+}
 
-const form       = document.getElementById('vizForm');
-const submitBtn  = document.getElementById('submitBtn');
-const statusSec  = document.getElementById('statusSection');
-const statusId   = document.getElementById('statusId');
-const statusBadge= document.getElementById('statusBadge');
-const statusMsg  = document.getElementById('statusMessage');
-const progressFill = document.getElementById('progressFill');
-const progressPct  = document.getElementById('progressPercent');
-const progressSub  = document.getElementById('progressSub');
-const statusActions= document.getElementById('statusActions');
-const downloadBtn  = document.getElementById('downloadBtn');
-const newBtn       = document.getElementById('newBtn');
-const themeModal   = document.getElementById('themeModal');
-const themeGrid    = document.getElementById('themeGrid');
-const modalClose   = document.getElementById('modalClose');
-const paletteBtn   = document.getElementById('themePaletteBtn');
-const sourceSelect = document.getElementById('sourceSelect');
+/* ── build controls ── */
+async function init() {
+  options = await api('/options');
+  for (const id of Object.keys(options.modes)) {
+    const [name, desc] = MODE_LABELS[id] || [pretty(id), ''];
+    $('modes').append(el('label', {},
+      el('input', { type: 'radio', name: 'mode', value: id, checked: id === 'music-video' }),
+      el('span', {}, el('b', { textContent: name }), desc)));
+  }
+  for (const t of options.themes) {
+    $('worlds').append(el('label', {},
+      el('input', { type: 'radio', name: 'world', value: t.id, checked: t.id === 'neon-cyberpunk' }),
+      el('img', { src: `/static/themes/${t.id}.webp`, alt: '', loading: 'lazy' }),
+      el('span', { textContent: t.label })));
+  }
+  const fill = (id, list, label = x => x) => list.forEach(v => $(id).append(el('option', { value: v, textContent: label(v) })));
+  fill('aspect', options.aspects, v => SHAPES[v] || v);
+  fill('resolution', options.resolutions);
+  fill('fps', options.fps, v => `${v} fps`);
+  fill('look', Object.keys(options.looks), v => options.looks[v]);
+  fill('scene', options.scenes, pretty);
+  $('resolution').value = '1080p';
 
-let currentJobId = null;
-let pollInterval = null;
+  $('form').addEventListener('input', sync);
+  $('form').addEventListener('submit', e => { e.preventDefault(); submit(); });
+  document.querySelectorAll('input[name="world"]').forEach(r => r.addEventListener('change', () => { $('theme').value = ''; sync(); }));
+  document.querySelectorAll('input[name="mode"]').forEach(r => r.addEventListener('change', onMode));
+  setupDrop('audioDrop', 'audio', 'Choose an audio file or drop it here');
+  setupDrop('stillsDrop', 'stills', 'Add your own images to cut in (cover art, photos)');
+  $('cancel').addEventListener('click', cancel);
+  $('again').addEventListener('click', () => { $('seed').value = Number($('seed').value || 1) + 1; submit(); });
+  sync();
 
-/* ── Theme modal ────────────────────────────────────────────────── */
-function renderThemeGrid() {
-  themeGrid.innerHTML = THEMES.map(t => {
-    const colors = themeColors(t.id);
-    const swatch = colors.map(c =>
-      `<span style="flex:1;background:${c}"></span>`
-    ).join('');
-    return `
-      <div class="theme-card" data-id="${t.id}">
-        <div class="theme-swatch">${swatch}</div>
-        <div class="theme-name">${t.name}</div>
-        <div class="theme-desc">${t.desc}</div>
-      </div>`;
-  }).join('');
-  themeGrid.querySelectorAll('.theme-card').forEach(card => {
-    card.addEventListener('click', () => {
-      const id = card.dataset.id;
-      document.getElementById('theme').value = id;
-      themeModal.classList.add('hidden');
-    });
+  const last = localStorage.getItem('viz_job');
+  if (last) {
+    try { job = await api('/status/' + last); show(); if (!FINISHED.includes(job.status)) poll(); }
+    catch { localStorage.removeItem('viz_job'); job = null; }
+  }
+}
+
+function onMode() {
+  // Suggest a world that suits the mode, unless the user described their own
+  const pick = { race: 'night-race', rave: 'rave-laser' }[checked('mode')];
+  if (pick && !$('theme').value) document.querySelector(`input[name="world"][value="${pick}"]`).checked = true;
+  $('fps').value = checked('mode') === 'music-video' ? '24' : '30';
+  sync();
+}
+
+function setupDrop(boxId, inputId, empty) {
+  const box = $(boxId), input = $(inputId), text = box.querySelector('span');
+  ['dragenter', 'dragover'].forEach(e => box.addEventListener(e, () => box.classList.add('over')));
+  ['dragleave', 'drop'].forEach(e => box.addEventListener(e, () => box.classList.remove('over')));
+  input.addEventListener('change', () => {
+    const names = [...input.files].map(f => f.name);
+    text.textContent = names.length > 2 ? `${names.length} files` : names.join(', ') || empty;
+    box.classList.toggle('has', names.length > 0);
   });
 }
 
-function themeColors(id) {
-  const palettes = {
-    'cosmic-space':     ['#050514','#3a5ac8','#8855ff','#64c8ff'],
-    'neon-cyberpunk':   ['#05001a','#00ffc8','#ff0064','#ff64ff'],
-    'ocean-deep':       ['#000a20','#003c99','#00bac8','#64ffc8'],
-    'firestorm':        ['#0f0200','#ff3a00','#ffc832','#ff9632'],
-    'geometric-minimal':['#14142a','#ececff','#b4b4ff','#d8d8ff'],
-    'vaporwave':        ['#14002a','#ff64c8','#64c8ff','#ff96dc'],
-    'nature-forest':    ['#051405','#1ea82e','#64ffa0','#80ff80'],
-    'dark-gothic':      ['#00000d','#500050','#b40050','#960096'],
-    'retro-80s':        ['#0a0018','#ff9632','#64c8ff','#ffc864'],
-    'abstract-particles':['#0a0515','#ff6464','#64c8ff','#ff96c8'],
-    'anime-style':      ['#14143a','#ff78c8','#64c8ff','#ffc8dc'],
-    'photo-realistic':  ['#141420','#ececff','#d4d4d4','#ffffff'],
-  };
-  return palettes[id] || ['#14142a','#a78bfa','#7c5cfc','#c9c2e6'];
+function sync() {
+  const mode = checked('mode'), loop = mode === 'loop', src = checked('source');
+  $('sourceBox').hidden = $('titleBox').hidden = $('clipField').hidden = loop;
+  $('loopBox').hidden = !loop;
+  document.querySelectorAll('[data-source]').forEach(n => { n.hidden = n.dataset.source !== src; });
+  $('rangeRow').hidden = loop || $('clip').value !== 'range';
+  $('strobeNote').hidden = $('strobe').value !== 'safe';
+  $('strobeWarn').hidden = $('strobe').value !== 'full';
+  $('intensityOut').textContent = Math.round($('intensity').value * 100) + '%';
+  const bpm = Number($('bpm').value);
+  $('loopNote').textContent = bpm > 0 ? `${(240 / bpm * Number($('bars').value)).toFixed(1)} seconds. The end dissolves into the start, so it repeats without a jump.` : '';
+  if (!job) {
+    const t = options.themes.find(x => x.id === checked('world'));
+    const own = $('theme').value.trim();
+    $('still').src = `/static/themes/${t.id}.webp`;
+    $('worldName').textContent = own || t.label;
+    $('worldDesc').textContent = own ? 'The world and colours are picked from your description when you render.' : t.desc;
+  }
 }
 
-paletteBtn.addEventListener('click', () => {
-  renderThemeGrid();
-  themeModal.classList.remove('hidden');
-});
-modalClose.addEventListener('click', () => themeModal.classList.add('hidden'));
-themeModal.querySelector('.modal-backdrop').addEventListener('click', () =>
-  themeModal.classList.add('hidden'));
+/* ── submit ── */
+function fail(msg) { $('formError').textContent = msg; $('formError').hidden = !msg; }
 
-/* ── Form submit ────────────────────────────────────────────────── */
-form.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (submitBtn.disabled) return;
+async function submit() {
+  fail('');
+  const mode = checked('mode'), src = checked('source'), data = new FormData();
+  if (mode !== 'loop') {
+    if (src === 'link') {
+      const url = $('url').value.trim();
+      if (!url) { fail('Paste a link to your track, upload a file, or pick the demo track.'); $('url').focus(); return; }
+      data.append('url', url);
+    } else if (src === 'file') {
+      if (!$('audio').files[0]) return fail('Choose an audio file first.');
+      data.append('audio', $('audio').files[0]);
+    } else data.append('demo', 'true');
+    const clip = $('clip').value;
+    data.append('clip', clip === 'full' || clip === 'range' ? clip : 'highlight');
+    if (clip === 'range') { data.append('start', $('start').value || 0); data.append('length', $('length').value || 0); }
+    else if (clip !== 'full') data.append('length', clip);
+    data.append('title', $('title').value);
+    data.append('artist', $('artist').value);
+  } else { data.append('bpm', $('bpm').value || 0); data.append('bars', $('bars').value); }
+  for (const f of $('stills').files) data.append('stills', f);
+  data.append('mode', mode);
+  data.append('theme', $('theme').value.trim() || checked('world'));
+  for (const id of ['aspect', 'resolution', 'fps', 'quality', 'look', 'scene', 'strobe', 'letterbox', 'intensity']) data.append(id, $(id).value);
+  data.append('seed', $('seed').value || 1);
 
-  const url      = document.getElementById('url').value.trim();
-  const theme    = document.getElementById('theme').value.trim() || 'default';
-  const resolution = document.getElementById('resolution').value;
-  const fps      = parseInt(document.getElementById('fps').value);
-
-  // Spotify validation
-  if (sourceSelect.value === 'spotify' && !url.includes('spotify.com')) {
-    statusMsg.textContent = 'That does not look like a Spotify link.';
-    return;
-  }
-
-  submitBtn.disabled = true;
-  submitBtn.innerHTML = '<span class="btn-icon">⟳</span> Processing…';
-
-  const fd = new FormData(form);
-  fd.append('url', url);
-  fd.append('theme', theme);
-  fd.append('resolution', resolution);
-  fd.append('fps', fps);
-
+  $('submit').disabled = true;
   try {
-    const res = await apiFetch('/api/process', { method: 'POST', body: fd });
-    const job = await res.json();
-    currentJobId = job.id || Object.keys(jobs || {}).pop();
-    // job id returned from post; store it
-    currentJobId = (await res.json()).id;
-    startPolling(currentJobId);
-  } catch (err) {
-    statusMsg.textContent = 'Request failed: ' + err.message;
-    submitBtn.disabled = false;
-    submitBtn.innerHTML = '<span class="btn-icon">✦</span> Generate Visuals';
-  }
-});
+    clearTimeout(timer);
+    job = await api('/process', { method: 'POST', body: data });
+    localStorage.setItem('viz_job', job.id);
+    drawn = 0;
+    for (const id of ['shots', 'prompts', 'sections']) $(id).replaceChildren();
+    show();
+    poll();
+    if (matchMedia('(max-width: 1000px)').matches) $('monitor').scrollIntoView({ behavior: 'smooth' });
+  } catch (e) { fail(e.message); $('submit').disabled = false; }
+}
 
-/* ── Status display ─────────────────────────────────────────────── */
-function showStatus(id, job) {
-  statusSec.classList.remove('hidden');
-  statusId.textContent = 'Job #' + id;
-  statusMsg.innerHTML = job.message.replace(
-    /(1920|1080|1440|4K|BPM|beats|frames|seconds|MB|KB|AI|keyframe|Keyframe)/g,
-    '<span class="highlight">$1</span>'
-  );
+async function cancel() {
+  $('cancel').disabled = true;
+  try { job = await api('/cancel/' + job.id, { method: 'POST' }); show(); } catch (e) { fail(e.message); }
+}
 
-  // Show AI keyframe info if available
-  if (job.ai_prompts && job.ai_prompts.length > 0 && job.status !== 'done') {
-    const promptSection = document.getElementById('aiPromptSection');
-    if (promptSection) {
-      promptSection.style.display = 'block';
-      renderAIPrompts(job.ai_prompts);
+/* ── progress ── */
+let misses = 0;
+function poll() {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    try { job = await api('/status/' + job.id); misses = 0; show(); }
+    catch (e) {
+      if (e.status || ++misses > 20) { $('message').textContent = e.status ? e.message : 'Lost contact with the server. Reload to try again.'; $('submit').disabled = false; return; }
+      $('message').textContent = 'Reconnecting';
     }
+    if (!FINISHED.includes(job.status)) poll();
+  }, 1000);
+}
+
+const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const eta = s => s == null ? '' : s < 90 ? `about ${Math.max(1, Math.round(s))} s left` : `about ${Math.round(s / 60)} min left`;
+
+function show() {
+  const over = FINISHED.includes(job.status), done = job.status === 'done';
+  $('status').hidden = false;
+  $('caption').hidden = true;
+  $('status').classList.toggle('failed', job.status === 'error');
+  const r = job.result;
+  $('message').textContent = done ? `${job.title || 'Your video'} is ready` : job.message;
+  $('eta').textContent = done ? `${r.width}×${r.height}, ${clock(r.duration)}, ${(r.size / 1e6).toFixed(1)} MB` : over ? '' : eta(job.eta) || `${Math.round(job.progress)}%`;
+  $('bar').hidden = over;
+  $('bar').firstElementChild.style.width = job.progress + '%';
+  $('bar').setAttribute('aria-valuenow', Math.round(job.progress));
+  $('cancel').hidden = over;
+  $('cancel').disabled = false;
+  $('again').hidden = !over;
+  $('again').textContent = done ? 'Render a different edit' : 'Try again';
+  $('download').hidden = !done;
+  $('submit').disabled = !over;
+
+  // Board: song sections, then one frame per shot
+  $('board').hidden = !job.storyboard.length;
+  const dur = job.duration || 1;
+  if (!$('sections').childElementCount || drawn === 0) {
+    $('sections').replaceChildren(...job.sections.map(s => {
+      const n = el('span', { className: s.kind === 'drop' ? 'drop-s' : s.kind, textContent: pretty(s.kind), title: `${pretty(s.kind)}, ${clock(s.start)} to ${clock(s.end)}` });
+      n.style.flex = `${Math.max(s.end - s.start, .01)} 1 0`;
+      return n;
+    }), el('i', { hidden: true }));
+  }
+  $('sections').hidden = !job.sections.length;
+  for (; drawn < job.storyboard.length; drawn++) {
+    const s = job.storyboard[drawn];
+    $('shots').append(el('li', {}, el('img', { src: `/api/storyboard/${job.id}/${drawn}`, alt: '' }),
+      el('b', { textContent: pretty(s.scene) }), ` ${clock(s.start)}`));
+  }
+  const at = job.frames && job.frame ? job.frame / job.frames * dur : 0;
+  if (!over) playhead(at);
+
+  $('promptsBox').hidden = !job.prompts.length;
+  if (job.prompts.length && !$('prompts').childElementCount) {
+    $('prompts').append(...job.prompts.map(p => el('li', { textContent: `${clock(p.time)}  ${p.prompt}` })));
   }
 
-  const badgeMap = {
-    queued: '',
-    downloading: 'downloading',
-    analyzing: '',
-    generating: 'generating',
-    encoding: 'encoding',
-    done: 'done',
-    error: 'error',
-  };
-  statusBadge.textContent = job.status;
-  statusBadge.className = 'status-badge ' + (badgeMap[job.status] || '');
-
-  progressFill.style.width = (job.progress || 0) + '%';
-  progressPct.textContent = Math.round(job.progress || 0) + '%';
-  progressSub.textContent = job.message.split('.')[0] || '';
-
-  if (job.status === 'done') {
-    downloadBtn.href = '/api/download/' + id;
-    statusActions.style.display = 'flex';
-    submitBtn.disabled = false;
-    submitBtn.innerHTML = '<span class="btn-icon">✦</span> Generate Visuals';
-  } else if (job.status === 'error') {
-    statusActions.style.display = 'flex';
-    submitBtn.disabled = false;
-    submitBtn.innerHTML = '<span class="btn-icon">✦</span> Generate Visuals';
-  } else {
-    statusActions.style.display = 'none';
+  // Monitor
+  const v = $('video');
+  v.hidden = !done;
+  $('still').hidden = done;
+  $('tag').hidden = over || job.status !== 'rendering';
+  $('tag').textContent = job.frame ? `Frame ${job.frame} of ${job.frames}` : '';
+  if (done && v.dataset.id !== job.id) {
+    v.dataset.id = job.id;
+    v.poster = job.storyboard.length ? `/api/storyboard/${job.id}/${Math.min(1, job.storyboard.length - 1)}` : '';
+    v.src = '/api/video/' + job.id;
+    $('download').href = '/api/download/' + job.id;
+    playhead(0);
+  } else if (!done) {
+    if (v.dataset.id) { v.pause(); v.removeAttribute('src'); delete v.dataset.id; }
+    if (job.has_preview && !over) $('still').src = `/api/preview/${job.id}?f=${job.frame}`;
+    else if (job.storyboard.length && !job.has_preview) $('still').src = `/api/storyboard/${job.id}/${job.storyboard.length - 1}`;
   }
 }
 
-function renderAIPrompts(prompts) {
-  const container = document.getElementById('aiPromptList');
-  if (!container) return;
-  container.innerHTML = prompts.map((p, i) => {
-    const hasImage = p.image_path ? '✓' : '○';
-    const label = p.image_path ? 'Visual ready' : 'Prompt generated — generate image';
-    return `
-      <div class="ai-prompt-item">
-        <div class="ai-prompt-header">
-          <span class="ai-prompt-time">t=${p.time.toFixed(1)}s</span>
-          <span class="ai-prompt-intensity">${p.intensity.toFixed(2)} intensity</span>
-          <span class="ai-prompt-status">${hasImage} ${label}</span>
-        </div>
-        <div class="ai-prompt-text">${p.prompt}</div>
-      </div>`;
-  }).join('');
+function playhead(t) {
+  const dur = job?.duration || 1, mark = $('sections').querySelector('i');
+  if (mark) { mark.hidden = false; mark.style.left = Math.min(100, t / dur * 100) + '%'; }
+  let now = -1;
+  (job?.storyboard || []).forEach((s, i) => { if (t >= s.start && t < s.end) now = i; });
+  [...$('shots').children].forEach((n, i) => n.classList.toggle('now', i === now));
 }
+$('video').addEventListener('timeupdate', () => playhead($('video').currentTime));
 
-function startPolling(id) {
-  stopPolling();
-  pollInterval = setInterval(async () => {
-    try {
-      const res = await apiFetch('/api/status/' + id);
-      const job = await res.json();
-      showStatus(id, job);
-      // Fetch AI prompts separately (not in status response)
-      if (job.status === 'generating' || job.status === 'done') {
-        try {
-          const pr = await apiFetch('/api/keyframes/prompts/' + id);
-          const prompts = await pr.json();
-          if (prompts.prompts && prompts.prompts.length > 0) {
-            job.ai_prompts = prompts.prompts;
-            showStatus(id, job);
-          }
-        } catch {}
-      }
-      if (job.status === 'done' || job.status === 'error') {
-        stopPolling();
-      }
-    } catch {
-      stopPolling();
-    }
-  }, 800);
-}
-
-function stopPolling() {
-  if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
-}
-
-newBtn.addEventListener('click', () => {
-  statusSec.classList.add('hidden');
-  currentJobId = null;
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-});
-
-/* ── Source select affects URL placeholder ─────────────────────── */
-sourceSelect.addEventListener('change', () => {
-  const placeholders = {
-    youtube:    'https://youtube.com/watch?v=...',
-    soundcloud: 'https://soundcloud.com/artist/track',
-    spotify:    'https://open.spotify.com/track/...',
-  };
-  document.getElementById('url').placeholder = placeholders[sourceSelect.value] || '';
-});
-
-/* ── Demo beat animation in header ─────────────────────────────── */
-(function demoBeat() {
-  const logoAccent = document.querySelector('.logo .accent');
-  if (!logoAccent) return;
-  let beat = 0;
-  setInterval(() => {
-    const t = Date.now() / 1000;
-    // simulate a 128 BPM pulse
-    const phase = (t * 128 / 60) % 1;
-    const glow = 0.6 + 0.4 * Math.sin(phase * Math.PI * 2);
-    logoAccent.style.textShadow = `0 0 ${12 * glow}px rgba(167,139,250,${0.3 * glow})`;
-  }, 50);
-})();
-
-/* ── Fix: fetch returns id in response ─────────────────────────── */
-// Patch: the /api/process endpoint returns the job directly; we need to
-// extract job_id from it. Since jobs dict keys are UUID-based, we use a
-// small workaround — ask status endpoint to find the latest job.
-async function getLatestJobId() {
-  // Simple approach: enumerate known status endpoints isn't available,
-  // so we rely on the response containing the job_id directly.
-  // The backend returns the ProcessingStatus; we augment it.
-  return null;
-}
+init().catch(e => fail(e.message));

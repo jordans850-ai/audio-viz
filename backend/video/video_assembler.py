@@ -1,88 +1,108 @@
 """
-Video Assembler
-Takes generated frames + the original audio and produces a final MP4 via FFmpeg.
+Video encoder: streams raw frames straight into FFmpeg and muxes the original audio.
+
+Nothing touches disk between the renderer and the MP4, and only one frame is in flight.
 """
 
+from __future__ import annotations
+
+import os
+import shutil
 import subprocess
 import tempfile
-import shutil
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-import cv2
-from PIL import Image
 
 
-class VideoAssembler:
-    """Takes generated frames + original audio and produces an MP4 via FFmpeg."""
+@lru_cache(maxsize=1)
+def ffmpeg_path() -> str:
+    """System FFmpeg if there is one, otherwise the binary shipped with imageio-ffmpeg."""
+    found = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:
+        raise RuntimeError("FFmpeg not found. Install it, or `pip install imageio-ffmpeg`.") from exc
 
-    def __init__(self, audio_path: str, output_path: str):
-        self.audio_path = audio_path
-        self.output_path = output_path
-        self._frame_dir = None
 
-    def assemble(self, frames: list, fps: int = 60) -> str:
-        """
-        Write frames to a temp directory as PNGs, then use FFmpeg to combine
-        with the audio into an MP4 (H.264 + AAC).
-        Returns the output file path.
-        """
-        self._frame_dir = tempfile.mkdtemp(prefix="viz_frames_")
-        frame_path = Path(self._frame_dir)
+def _tail(text: str, n: int = 6) -> str:
+    return "\n".join(line for line in text.strip().splitlines()[-n:])
 
-        for i, frame in enumerate(frames):
-            out = frame_path / f"frame_{i:06d}.png"
-            if isinstance(frame, np.ndarray):
-                cv2.imwrite(str(out), frame)
-            elif hasattr(frame, 'save'):   # PIL Image
-                frame.save(str(out))
-            else:
-                raise TypeError(f"Unsupported frame type: {type(frame)}")
 
-        cmd = [
-            "ffmpeg", "-y",
-            "-framerate", str(fps),
-            "-i", str(frame_path / "frame_%06d.png"),
-            "-i", self.audio_path,
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-preset", "medium",
-            "-crf", "18",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-shortest",
-            "-movflags", "+faststart",
-            self.output_path,
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg failed:\n{result.stderr}")
+def decode_audio(src: str | Path, dst: str | Path) -> Path:
+    """Convert any audio or video file to 44.1 kHz stereo WAV."""
+    cmd = [ffmpeg_path(), "-v", "error", "-y", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(dst)]
+    r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0 or not Path(dst).exists():
+        raise ValueError(f"That file has no audio I can read. {_tail(r.stderr, 2)}")
+    return Path(dst)
 
-        shutil.rmtree(self._frame_dir, ignore_errors=True)
-        self._frame_dir = None
 
-        if not Path(self.output_path).exists():
-            raise RuntimeError(f"Output file not created: {self.output_path}")
-        return self.output_path
+class VideoEncoder:
+    """
+    Context manager: `enc.write(rgb_frame)` for each frame. On a clean exit the MP4 is
+    finalised at `output`; on an exception (including cancellation) the partial file is removed.
+    """
 
-    def assemble_from_paths(self, frame_pattern: str, fps: int = 60) -> str:
-        """Assemble using an existing frame image pattern (e.g. frames/frame_%06d.png)."""
-        cmd = [
-            "ffmpeg", "-y",
-            "-framerate", str(fps),
-            "-i", frame_pattern,
-            "-i", self.audio_path,
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-preset", "fast",
-            "-crf", "20",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-shortest",
-            "-movflags", "+faststart",
-            self.output_path,
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg failed:\n{result.stderr}")
-        return self.output_path
+    def __init__(self, output: str | Path, width: int, height: int, fps: float, audio: str | Path | None = None,
+                 start: float = 0.0, duration: float | None = None, quality: str = "standard", fade_audio: bool = False):
+        self.output, self.size = Path(output), (height, width, 3)
+        crf, preset = {"draft": (23, "veryfast"), "standard": (18, "veryfast"), "master": (15, "medium")}.get(quality, (18, "veryfast"))
+        # Film grain is expensive to encode; the cap keeps files streamable at any resolution.
+        peak = max(6, int(width * height * fps / 1920 / 1080 / 30 * (22 if quality != "master" else 45)))
+        self.tmp = self.output.with_suffix(".part.mp4")
+        cmd = [ffmpeg_path(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+               "-framerate", f"{fps:g}", "-i", "pipe:0"]
+        if audio:
+            if start:
+                cmd += ["-ss", f"{start:.4f}"]
+            if duration:
+                cmd += ["-t", f"{duration:.4f}"]
+            cmd += ["-i", str(audio)]
+        cmd += ["-map", "0:v"]
+        if audio:
+            cmd += ["-map", "1:a", "-c:a", "aac", "-b:a", "256k"]
+            if fade_audio and duration:
+                cmd += ["-af", f"afade=t=in:d=0.05,afade=t=out:st={max(0.0, duration - 1.2):.3f}:d=1.2"]
+        cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv", "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+                "-maxrate", f"{peak}M", "-bufsize", f"{peak * 2}M", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                "-color_primaries", "bt709", "-color_trc", "bt709", "-movflags", "+faststart", str(self.tmp)]
+        self.cmd, self.proc, self._log = cmd, None, None
+
+    def __enter__(self) -> "VideoEncoder":
+        self.output.parent.mkdir(parents=True, exist_ok=True)
+        self._log = tempfile.TemporaryFile("w+")
+        self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self._log)
+        return self
+
+    def _error(self) -> RuntimeError:
+        self._log.seek(0)
+        return RuntimeError(f"FFmpeg failed: {_tail(self._log.read()) or 'no error output'}")
+
+    def write(self, frame: np.ndarray) -> None:
+        if frame.shape != self.size or frame.dtype != np.uint8:
+            raise ValueError(f"Expected uint8 frame {self.size}, got {frame.dtype} {frame.shape}")
+        try:
+            self.proc.stdin.write(np.ascontiguousarray(frame).data)
+        except (BrokenPipeError, OSError) as exc:
+            self.proc.wait()
+            raise self._error() from exc
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            if exc_type:
+                self.proc.kill()
+                self.proc.wait()
+                self.tmp.unlink(missing_ok=True)
+                return
+            self.proc.stdin.close()
+            if self.proc.wait() != 0:
+                self.tmp.unlink(missing_ok=True)
+                raise self._error()
+            self.tmp.replace(self.output)
+        finally:
+            self._log.close()

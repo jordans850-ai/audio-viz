@@ -1,306 +1,355 @@
 """
-Audio Visualizer — Backend
-FastAPI server with username/password session auth.
+Audio Visualizer — web server.
+
+FastAPI app with username/password sessions. Renders run one at a time on a worker thread,
+so the page stays responsive while frames are being drawn.
 """
 
-import os
-import uuid
+from __future__ import annotations
+
+import base64
 import logging
-import asyncio
+import os
+import secrets
+import shutil
 import sys
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
-_PROJECT_ROOT = Path(__file__).parent.parent
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-import numpy as np
-import librosa
 import cv2
-import httpx
-import secrets
-import base64
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
-from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-import yt_dlp
 import jinja2
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 
-# ─── Auth config ─────────────────────────────────────────────────────────────
+from backend.pipeline import ASPECTS, FPS, MAX_STILLS, SHORT_SIDE, Cancelled, RenderRequest, run
+from backend.visuals.director import MODES
+from backend.visuals.post import LOOKS
+from backend.visuals.scenes import SCENES
+from backend.visuals.themes import THEME_PRESETS
+
+VERSION = "2.0"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("audio-viz")
+
+# ─── Settings ────────────────────────────────────────────────────────────────
+
 AUTH_USERNAME = os.environ.get("AUTH_USERNAME", "viz")
 AUTH_PASSWORD = os.environ.get("AUTH_PASSWORD", "chang3th1s!23")  # ← CHANGE THIS
-_active_sessions: set[str] = set()
+AUTH_DISABLED = os.environ.get("AUTH_DISABLED", "").lower() in ("1", "true", "yes")
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "200"))
+KEEP_JOBS = int(os.environ.get("KEEP_JOBS", "20"))        # older renders are deleted
+MAX_QUEUE = int(os.environ.get("MAX_QUEUE", "8"))
 
-
-def check_auth(request: Request) -> bool:
-    session_id = request.cookies.get("viz_sid")
-    if session_id and session_id in _active_sessions:
-        return True
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Basic "):
-        try:
-            decoded = base64.b64decode(auth_header.split(" ", 1)[1]).decode("utf-8")
-            user, pwd = decoded.split(":", 1)
-            return user == AUTH_USERNAME and pwd == AUTH_PASSWORD
-        except Exception:
-            pass
-    return False
-
-
-async def auth_middleware(request: Request, call_next):
-    if (request.url.path.startswith("/api/health")
-            or request.url.path.startswith("/static")):
-        return await call_next(request)
-    if check_auth(request):
-        return await call_next(request)
-    if request.url.path in ("/", "", "/index.html"):
-        return HTMLResponse(
-            '<html><body style="display:flex;align-items:center;justify-content:center;'
-            'height:100vh;font-family:sans-serif;background:#08060f;color:#a78bfa">'
-            '<div style="text-align:center;width:100%;max-width:400px">'
-            '<h1 style="font-size:2rem;margin-bottom:.5rem">🔒 Locked</h1>'
-            '<p style="color:#7a72aa;margin-bottom:1.5rem">Enter credentials to access the visualizer</p>'
-            '<form method="POST" action="/api/login" style="display:flex;flex-direction:column;gap:.6rem">'
-            '<input name="username" placeholder="Username" required autofocus '
-            'style="padding:.6rem;border-radius:8px;border:1px solid #2a2548;'
-            'background:#141126;color:#c9c2e6;font-size:.9rem">'
-            '<input name="password" type="password" placeholder="Password" required '
-            'style="padding:.6rem;border-radius:8px;border:1px solid #2a2548;'
-            'background:#141126;color:#c9c2e6;font-size:.9rem">'
-            '<button type="submit" style="padding:.6rem;border-radius:8px;'
-            'border:none;background:#7c5cfc;color:#fff;font-weight:600;'
-            'font-size:.9rem;cursor:pointer">Login</button>'
-            '</form>'
-            '</div></body></html>',
-            status_code=401,
-        )
-    return HTMLResponse(
-        '<html><body style="display:flex;align-items:center;justify-content:center;'
-        'height:100vh;font-family:sans-serif;background:#08060f;color:#f06d6d">'
-        '<div style="text-align:center">'
-        '<h1 style="font-size:1.5rem;margin-bottom:.5rem">✗ Unauthorized</h1>'
-        '<p style="color:#7a72aa;margin-bottom:1.5rem">You do not have access.</p>'
-        '<a href="/" style="color:#a78bfa;text-decoration:none;'
-        'border:1px solid #2a2548;padding:.5rem 1rem;border-radius:8px;'
-        'display:inline-block">Go to login</a>'
-        '</div></body></html>',
-        status_code=401,
-    )
-
-
-# ─── Imports ────────────────────────────────────────────────────────────────
-
-from backend.analysis.audio_analysis import AudioAnalyzer
-from backend.visuals.visual_engine import VisualEngine, infer_theme, THEME_PRESETS
-from backend.visuals.ai_keyframes import AIKeyframeInjector, DemoImageProvider, Keyframe
-from backend.video.video_assembler import VideoAssembler
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-app = FastAPI(title="Audio Visualizer AI", version="1.0")
-app.middleware("http")(auth_middleware)
-
-# ─── Directories ─────────────────────────────────────────────────────────────
-
-BASE_DIR = Path(__file__).parent
+BASE_DIR = Path(__file__).resolve().parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 OUTPUT_DIR = BASE_DIR / "outputs"
 UPLOAD_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
 
-_jinja_env = jinja2.Environment(
-    loader=jinja2.FileSystemLoader(str(BASE_DIR / "templates")),
-    cache_size=0,
-)
-app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+if AUTH_DISABLED:
+    logger.warning("AUTH_DISABLED is set: anyone who can reach this server can use it.")
+elif AUTH_PASSWORD in ("chang3th1s!23", "ChangeMe123!"):
+    logger.warning("The password is one of this project's published defaults. Set AUTH_PASSWORD before deploying.")
+
+app = FastAPI(title="Audio Visualizer AI", version=VERSION)
+_jinja = jinja2.Environment(loader=jinja2.FileSystemLoader(str(BASE_DIR / "templates")), autoescape=True)
+
+# ─── Auth ────────────────────────────────────────────────────────────────────
+
+_sessions: set[str] = set()
+_OPEN_PATHS = ("/api/health", "/api/login", "/static/")
 
 
-# ─── Pydantic Models ─────────────────────────────────────────────────────────
-
-class VisualRequest(BaseModel):
-    url: str
-    theme: str = "default"
-    resolution: str = "1080p"
-    fps: int = 60
+def _credentials_ok(user: str, pwd: str) -> bool:
+    ok_user = secrets.compare_digest(user.encode(), AUTH_USERNAME.encode())
+    ok_pwd = secrets.compare_digest(pwd.encode(), AUTH_PASSWORD.encode())
+    return ok_user and ok_pwd
 
 
-class ProcessingStatus(BaseModel):
-    status: str
-    progress: float = 0.0
-    message: str = ""
-    output_path: Optional[str] = None
-    _ai_prompts: Optional[list] = None
+def check_auth(request: Request) -> bool:
+    if AUTH_DISABLED or request.cookies.get("viz_sid") in _sessions:
+        return True
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Basic "):
+        try:
+            user, pwd = base64.b64decode(header[6:]).decode("utf-8").split(":", 1)
+            return _credentials_ok(user, pwd)
+        except ValueError:
+            pass
+    return False
 
 
-# ─── Job store ───────────────────────────────────────────────────────────────
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith(_OPEN_PATHS) or check_auth(request):
+        return await call_next(request)
+    if path == "/":
+        return HTMLResponse(_jinja.get_template("login.html").render(error=""), status_code=401)
+    return JSONResponse({"detail": "Your session has ended. Reload the page to log in."}, status_code=401)
 
-jobs: dict[str, ProcessingStatus] = {}
+
+@app.post("/api/login")
+async def login(username: str = Form(""), password: str = Form("")):
+    if not _credentials_ok(username, password):
+        return HTMLResponse(_jinja.get_template("login.html").render(error="Wrong username or password."), status_code=401)
+    sid = secrets.token_hex(24)
+    _sessions.add(sid)
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie("viz_sid", sid, max_age=86400 * 30, httponly=True, samesite="lax")
+    return resp
 
 
-# ─── Download helper ─────────────────────────────────────────────────────────
+@app.get("/api/logout")
+async def logout(request: Request):
+    _sessions.discard(request.cookies.get("viz_sid", ""))
+    resp = RedirectResponse("/", status_code=303)
+    resp.delete_cookie("viz_sid")
+    return resp
 
-async def download_audio(url: str, output_path: Path) -> Path:
-    ydl_opts = {
-        "format": "bestaudio/best",
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "wav",
-                             "preferredquality": "192"}],
-        "outtmpl": str(output_path / "%(id)s.%(ext)s"),
-        "quiet": True, "no_warnings": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.extract_info(url, download=True)
-        for f in output_path.iterdir():
-            if f.suffix == ".wav":
-                return f
-        raise RuntimeError(f"No audio file found. URL: {url}")
+
+# ─── Jobs ────────────────────────────────────────────────────────────────────
+
+class Job:
+    PUBLIC = ("status", "progress", "message", "tempo", "duration", "sections", "shots", "frames", "frame", "eta",
+              "theme_id", "look", "prompts", "result")
+
+    def __init__(self, req: RenderRequest):
+        self.id = uuid.uuid4().hex[:12]
+        self.req = req
+        self.status, self.message, self.progress = "queued", "Waiting for the current render", 0.0
+        self.tempo = self.duration = self.shots = self.frames = self.frame = self.eta = None
+        self.theme_id = self.look = self.result = None
+        self.sections: list = []
+        self.prompts: list = []
+        self.storyboard: list = []
+        self.thumbs: list[bytes] = []
+        self.preview: Optional[bytes] = None
+        self.cancel = threading.Event()
+        self.created = time.time()
+        self.workdir = UPLOAD_DIR / self.id
+        self.output = OUTPUT_DIR / f"{self.id}.mp4"
+
+    @property
+    def finished(self) -> bool:
+        return self.status in ("done", "error", "cancelled")
+
+    def update(self, stage=None, shot=None, thumb=None, preview=None, **k):
+        if stage:
+            self.status = stage
+        if preview is not None:
+            self.preview = _jpeg(preview, 78)
+        if shot is not None:
+            self.thumbs.append(_jpeg(thumb, 82))
+            self.storyboard.append(shot)
+        for key, val in k.items():
+            setattr(self, key, val)
+
+    def as_dict(self) -> dict:
+        d = {k: getattr(self, k) for k in self.PUBLIC}
+        d.update(id=self.id, storyboard=list(self.storyboard), has_preview=self.preview is not None,
+                 mode=self.req.mode, title=self.req.title)
+        if self.status == "queued":
+            ahead = sum(1 for j in jobs.values() if not j.finished and j.created < self.created)
+            d["message"] = f"In line, {ahead} ahead of you" if ahead else "Starting"
+        return d
+
+
+def _jpeg(img, q: int) -> bytes:
+    return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
+
+
+jobs: "OrderedDict[str, Job]" = OrderedDict()
+_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="render")
+
+
+def _run_job(job: Job) -> None:
+    def progress(stage=None, **k):
+        # "done" is announced below, once the result is there for the page to read
+        if stage != "done":
+            job.update(stage=stage, **k)
+
+    try:
+        if job.cancel.is_set():
+            raise Cancelled()
+        out = run(job.req, job.workdir, job.output, progress, job.cancel.is_set)
+        job.result = {k: v for k, v in out.items() if k != "output"}
+        job.update(stage="done", message="Ready", progress=100, eta=None)
+        logger.info("Job %s done: %s", job.id, job.result)
+    except Cancelled:
+        job.update(stage="cancelled", message="Cancelled", eta=None)
+    except ValueError as exc:                      # something the user can fix
+        job.update(stage="error", message=str(exc), eta=None)
+    except Exception as exc:
+        logger.exception("Job %s failed", job.id)
+        job.update(stage="error", message=f"The render failed: {str(exc)[:300]}", eta=None)
+    finally:
+        shutil.rmtree(job.workdir, ignore_errors=True)
+
+
+def _prune() -> None:
+    done = [j for j in jobs.values() if j.finished]
+    for j in done[:max(0, len(done) - KEEP_JOBS)]:
+        j.output.unlink(missing_ok=True)
+        jobs.pop(j.id, None)
+
+
+def _job(job_id: str) -> Job:
+    if job_id not in jobs:
+        raise HTTPException(404, "That render no longer exists.")
+    return jobs[job_id]
+
+
+async def _save(up: UploadFile, dest: Path, budget: list[int]) -> None:
+    with open(dest, "wb") as fh:
+        while chunk := await up.read(1 << 20):
+            budget[0] -= len(chunk)
+            if budget[0] < 0:
+                raise HTTPException(413, f"Uploads are limited to {MAX_UPLOAD_MB} MB in total.")
+            fh.write(chunk)
 
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
 
 @app.get("/", response_class=HTMLResponse)
-async def index(request: Request):
-    return HTMLResponse(content=_jinja_env.get_template("index.html").render(request=request))
+async def index():
+    return HTMLResponse(_jinja.get_template("index.html").render(auth=not AUTH_DISABLED, version=VERSION))
 
 
-@app.post("/api/process")
-async def process_video(url: str = Form(...), theme: str = Form("default"),
-                        resolution: str = Form("1080p"), fps: int = Form(60)):
-    job_id = str(uuid.uuid4())[:8]
-    jobs[job_id] = ProcessingStatus(status="queued", message="Queued...", progress=0.0)
-    asyncio.create_task(run_job(job_id, url, theme, resolution, fps))
-    return {"id": job_id, **jobs[job_id].model_dump()}
-
-
-@app.get("/api/status/{job_id}")
-async def get_status(job_id: str):
-    if job_id not in jobs:
-        raise HTTPException(404, "Job not found")
-    return jobs[job_id]
-
-
-@app.get("/api/download/{job_id}")
-async def download_video(job_id: str):
-    if job_id not in jobs or not jobs[job_id].output_path:
-        raise HTTPException(404, "Not ready")
-    path = Path(jobs[job_id].output_path)
-    if not path.exists():
-        raise HTTPException(404, "File missing")
-    return StreamingResponse(open(path, "rb"), media_type="video/mp4",
-                             headers={"Content-Disposition": f"attachment; filename={path.name}"})
+@app.get("/api/options")
+async def options():
+    """Everything the page needs to build its controls."""
+    return {
+        "themes": [{"id": k, "label": t["label"], "desc": t["desc"], "scenes": t["scenes"], "look": t["look"],
+                    "palette": ["#%02x%02x%02x" % c for c in t["palette"]]} for k, t in THEME_PRESETS.items()],
+        "modes": MODES, "looks": {k: v.label for k, v in LOOKS.items()}, "scenes": list(SCENES), "resolutions": list(SHORT_SIDE),
+        "aspects": list(ASPECTS), "fps": list(FPS), "max_stills": MAX_STILLS, "max_upload_mb": MAX_UPLOAD_MB,
+    }
 
 
 @app.get("/api/themes")
 async def list_themes():
-    return {"themes": ["cosmic-space", "neon-cyberpunk", "ocean-deep", "firestorm",
-                       "geometric-minimal", "photo-realistic", "anime-style", "vaporwave",
-                       "nature-forest", "abstract-particles", "dark-gothic", "retro-80s"]}
+    return {"themes": list(THEME_PRESETS)}
+
+
+@app.post("/api/process", status_code=202)
+async def process(
+    url: str = Form(""), audio: Optional[UploadFile] = File(None), demo: bool = Form(False),
+    stills: list[UploadFile] = File([]), theme: str = Form("cosmic-space"), mode: str = Form("music-video"),
+    look: str = Form("auto"), scene: str = Form(""), resolution: str = Form("1080p"), aspect: str = Form("16:9"),
+    fps: int = Form(24), quality: str = Form("standard"), strobe: str = Form("safe"), letterbox: str = Form("auto"),
+    intensity: float = Form(1.0), title: str = Form("", max_length=80), artist: str = Form("", max_length=80),
+    clip: str = Form("full"), start: float = Form(0.0), length: float = Form(0.0), bpm: float = Form(128.0),
+    bars: int = Form(8), seed: int = Form(1),
+):
+    if sum(1 for j in jobs.values() if not j.finished) >= MAX_QUEUE:
+        raise HTTPException(429, "The render queue is full. Try again when a job finishes.")
+    has_file = bool(audio and audio.filename)
+    stills = [s for s in stills if s.filename]
+    if len(stills) > MAX_STILLS:
+        raise HTTPException(422, f"Add at most {MAX_STILLS} images.")
+    job = Job(RenderRequest(
+        url=url.strip(), audio=Path("upload") if has_file else None, demo=demo, theme=theme.strip()[:200], mode=mode, look=look,
+        scene=scene, resolution=resolution, aspect=aspect, fps=fps, quality=quality, strobe=strobe, letterbox=letterbox,
+        intensity=intensity, title=title, artist=artist, clip=clip, start=start, length=length, bpm=bpm, bars=bars, seed=seed))
+    try:
+        job.req.validate()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    job.workdir.mkdir(parents=True)
+    try:
+        budget = [MAX_UPLOAD_MB << 20]
+        if has_file and mode != "loop":
+            job.req.audio = job.workdir / "upload"          # never trust the client's file name
+            await _save(audio, job.req.audio, budget)
+        for i, s in enumerate(stills):
+            path = job.workdir / f"still_{i:02d}"
+            await _save(s, path, budget)
+            job.req.stills.append(path)
+    except BaseException:
+        shutil.rmtree(job.workdir, ignore_errors=True)
+        raise
+    jobs[job.id] = job
+    _prune()
+    _worker.submit(_run_job, job)
+    return job.as_dict()
+
+
+@app.get("/api/status/{job_id}")
+async def get_status(job_id: str):
+    return _job(job_id).as_dict()
+
+
+@app.post("/api/cancel/{job_id}")
+async def cancel(job_id: str):
+    job = _job(job_id)
+    job.cancel.set()
+    if job.status == "queued":
+        job.update(stage="cancelled", message="Cancelled")
+    return job.as_dict()
+
+
+@app.get("/api/preview/{job_id}")
+async def preview(job_id: str):
+    data = _job(job_id).preview
+    if data is None:
+        raise HTTPException(404, "No preview yet.")
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/storyboard/{job_id}/{n}")
+async def storyboard(job_id: str, n: int):
+    thumbs = _job(job_id).thumbs
+    if not 0 <= n < len(thumbs):
+        raise HTTPException(404, "No such shot.")
+    return Response(thumbs[n], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+def _finished_file(job_id: str) -> Job:
+    job = _job(job_id)
+    if job.status != "done" or not job.output.exists():
+        raise HTTPException(404, "That video isn't ready.")
+    return job
+
+
+@app.get("/api/video/{job_id}")
+async def stream_video(job_id: str):
+    return FileResponse(_finished_file(job_id).output, media_type="video/mp4")      # supports seeking
+
+
+@app.get("/api/download/{job_id}")
+async def download_video(job_id: str):
+    job = _finished_file(job_id)
+    stem = "-".join("".join(c if c.isalnum() else " " for c in f"{job.req.artist} {job.req.title}").split())
+    return FileResponse(job.output, media_type="video/mp4", filename=f"{stem or 'audio-viz-' + job.id}.mp4")
 
 
 @app.get("/api/keyframes/prompts/{job_id}")
 async def get_ai_prompts(job_id: str):
-    if job_id not in jobs:
-        raise HTTPException(404, "Job not found")
-    prompts = getattr(jobs[job_id], '_ai_prompts', None)
-    return {"prompts": prompts or [], "count": len(prompts or []),
-            "message": "No AI keyframes generated yet" if not prompts else ""}
+    """Image prompts for each drop, to use with any image generator and add back as stills."""
+    p = _job(job_id).prompts
+    return {"prompts": p, "count": len(p)}
 
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "version": "1.0"}
+    return {"status": "ok", "version": VERSION}
 
 
-# ─── Auth endpoints ──────────────────────────────────────────────────────────
-
-@app.post("/api/login")
-async def login(request: Request):
-    form = await request.form()
-    user, pwd = form.get("username", ""), form.get("password", "")
-    if user == AUTH_USERNAME and pwd == AUTH_PASSWORD:
-        sid = secrets.token_hex(16)
-        _active_sessions.add(sid)
-        resp = HTMLResponse(
-            '<html><script>window.location.href = window.location.origin'
-            '+ window.location.pathname</script><body><p>✓ Logged in. Redirecting...</p></body></html>')
-        resp.set_cookie("viz_sid", sid, max_age=86400 * 30, httponly=True, samesite="lax")
-        return resp
-    return HTMLResponse(
-        '<html><body style="display:flex;align-items:center;justify-content:center;'
-        'height:100vh;font-family:sans-serif;background:#08060f;color:#f06d6d">'
-        '<div style="text-align:center">'
-        '<h1 style="font-size:1.5rem;margin-bottom:.5rem">✗ Wrong Credentials</h1>'
-        '<p style="color:#7a72aa;margin-bottom:1.5rem">Try again.</p>'
-        '<form method="GET" action="/">'
-        '<button type="submit" style="padding:.6rem 1.2rem;border-radius:8px;'
-        'border:1px solid #2a2548;background:#141126;color:#c9c2e6;'
-        'font-size:.9rem;cursor:pointer">Try Again</button>'
-        '</form></div></body></html>',
-        status_code=401,
-    )
-
-
-@app.get("/api/logout")
-async def logout(request: Request):
-    resp = RedirectResponse(url="/")
-    resp.delete_cookie("viz_sid")
-    return resp
-
-
-# ─── Background job runner ───────────────────────────────────────────────────
-
-async def run_job(job_id: str, url: str, theme: str, resolution: str, fps: int):
-    job = jobs[job_id]
-    try:
-        job.status, job.message, job.progress = "downloading", "Downloading audio...", 5
-        audio_path = await download_audio(url, UPLOAD_DIR)
-        job.progress, job.message = 10, f"Downloaded: {audio_path.name}"
-
-        job.status, job.message = "analyzing", "Analyzing beats, tempo, energy..."
-        analyzer = AudioAnalyzer(str(audio_path))
-        analysis = analyzer.analyze()
-        duration, beats = analysis["duration"], analysis["beats"]
-        tempo, energy = analysis["tempo"], analysis["energy"]
-        spectral_flux = analysis.get("spectral_flux", [])
-        job.progress, job.message = 30, f"Found {len(beats)} beats @ {tempo:.1f} BPM, {duration:.1f}s"
-
-        res_map = {"1080p": (1920, 1080), "1440p": (2560, 1440), "4K": (3840, 2160)}
-        width, height = res_map.get(resolution, (1920, 1080))
-        engine = VisualEngine(width, height, theme=theme)
-        theme_config = engine.theme
-
-        job.status, job.message = "generating", "Generating AI keyframes for beat drops..."
-        kf_dir = UPLOAD_DIR / f"{job_id}_keyframes"
-        kf_dir.mkdir(parents=True, exist_ok=True)
-        injector = AIKeyframeInjector(theme=theme_config, keyframes_dir=kf_dir,
-                                       max_keyframes=8, image_provider=DemoImageProvider(kf_dir),
-                                       theme_name=theme if theme in THEME_PRESETS else None)
-        beat_drops = engine._detect_beat_drops(beats, energy, spectral_flux)  # type: ignore
-        ai_keyframes = injector.inject(beat_drops)
-        num_ai = len([kf for kf in ai_keyframes if kf.generated])
-        job.message = f"AI keyframes ready: {num_ai}/{len(ai_keyframes)} images loaded"
-        job.progress = 45
-        job._ai_prompts = injector.get_prompts_for_review()
-
-        job.status, job.message = "generating", "Generating visuals with AI keyframes..."
-        frames = engine.render(beats=beats, energy=energy, spectral_flux=spectral_flux,
-                                tempo=tempo, fps=fps, duration=duration, ai_keyframes=ai_keyframes)
-        job.progress, job.message = 75, f"Generated {len(frames)} frames (with {len(ai_keyframes)} AI keyframes)"
-
-        job.status, job.message = "encoding", "Encoding final video with FFmpeg..."
-        assembler = VideoAssembler(str(audio_path), str(OUTPUT_DIR / f"{job_id}.mp4"))
-        output_path = assembler.assemble(frames, fps)
-        job.progress, job.status, job.message = 100, "done", "Done! 🎉"
-        job.output_path = output_path
-        logger.info(f"Job {job_id} complete: {output_path}")
-
-    except Exception as e:
-        logger.exception(f"Job {job_id} failed")
-        job.status, job.message = "error", f"Error: {str(e)}"
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))

@@ -2,222 +2,149 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Audio Visualizer AI — Beat-Driven 1080p+ Visuals</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Audio Viz: beat-cut music videos and backgrounds</title>
+  <meta name="description" content="Turn a track into a cinematic, beat-cut video.">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <div class="app">
-    <!-- Header -->
-    <header>
-      <div class="logo">
-        <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
-          <circle cx="16" cy="16" r="14" stroke="#a78bfa" stroke-width="2"/>
-          <path d="M8 20 L12 12 L16 18 L20 8 L24 20" stroke="#a78bfa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <span>Audio Viz <span class="accent">AI</span></span>
+  <header class="top">
+    <span class="wordmark">Audio Viz</span>
+    {% if auth %}<a href="/api/logout">Log out</a>{% endif %}
+  </header>
+
+  <main class="desk">
+    <form id="form" class="controls" novalidate>
+      <fieldset>
+        <legend>What are you making?</legend>
+        <div class="modes" id="modes"></div>
+      </fieldset>
+
+      <fieldset id="sourceBox">
+        <legend>Track</legend>
+        <div class="seg" role="radiogroup" aria-label="Track source">
+          <label><input type="radio" name="source" value="link" checked><span>Link</span></label>
+          <label><input type="radio" name="source" value="file"><span>Upload</span></label>
+          <label><input type="radio" name="source" value="demo"><span>Demo track</span></label>
+        </div>
+        <div data-source="link">
+          <input type="url" id="url" placeholder="YouTube or SoundCloud link" aria-label="Track link" autocomplete="off">
+        </div>
+        <div data-source="file" hidden>
+          <label class="drop" id="audioDrop"><input type="file" id="audio" accept="audio/*,video/*"><span>Choose an audio file or drop it here</span></label>
+        </div>
+        <p data-source="demo" class="note" hidden>A built-in 60 second track at 128 BPM with two drops.</p>
+      </fieldset>
+
+      <fieldset id="loopBox" hidden>
+        <legend>Loop</legend>
+        <div class="row">
+          <label>BPM<input type="number" id="bpm" min="40" max="220" step="0.1" value="128"></label>
+          <label>Bars<select id="bars"><option>4</option><option selected>8</option><option>16</option><option>32</option></select></label>
+        </div>
+        <p class="note" id="loopNote"></p>
+      </fieldset>
+
+      <fieldset>
+        <legend>World</legend>
+        <input type="text" id="theme" maxlength="200" placeholder="Describe one, such as: red and gold race" aria-label="Describe a world">
+        <div class="worlds" id="worlds" role="radiogroup" aria-label="Preset worlds"></div>
+      </fieldset>
+
+      <fieldset id="titleBox">
+        <legend>Opening title</legend>
+        <div class="row">
+          <label>Song<input type="text" id="title" maxlength="60" placeholder="Optional"></label>
+          <label>Artist<input type="text" id="artist" maxlength="60" placeholder="Optional"></label>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Format</legend>
+        <div class="row three">
+          <label>Shape<select id="aspect"></select></label>
+          <label>Resolution<select id="resolution"></select></label>
+          <label>Frame rate<select id="fps"></select></label>
+        </div>
+        <div class="row">
+          <label id="clipField">Length
+            <select id="clip">
+              <option value="full">Whole track</option>
+              <option value="15">Best 15 seconds</option>
+              <option value="30">Best 30 seconds</option>
+              <option value="60">Best 60 seconds</option>
+              <option value="range">Choose start and length</option>
+            </select></label>
+          <label>Quality
+            <select id="quality">
+              <option value="draft">Draft (fastest)</option>
+              <option value="standard" selected>Standard</option>
+              <option value="master">Master (slowest)</option>
+            </select></label>
+        </div>
+        <div class="row" id="rangeRow" hidden>
+          <label>Start (seconds)<input type="number" id="start" min="0" step="0.1" value="0"></label>
+          <label>Length (seconds)<input type="number" id="length" min="1" step="0.1" value="30"></label>
+        </div>
+      </fieldset>
+
+      <details>
+        <summary>Look, camera and images</summary>
+        <div class="row">
+          <label>Film look<select id="look"><option value="auto">Match the world</option></select></label>
+          <label>Scene<select id="scene"><option value="">Cut between several</option></select></label>
+        </div>
+        <div class="row">
+          <label>Flashes
+            <select id="strobe">
+              <option value="safe">Limited</option>
+              <option value="off">No white flashes</option>
+              <option value="full">Full strobe</option>
+            </select></label>
+          <label>Letterbox<select id="letterbox"><option value="auto">Automatic</option><option value="on">On</option><option value="off">Off</option></select></label>
+        </div>
+        <p class="note" id="strobeNote">Limited keeps full-screen flashes to 3 a second or fewer. Lasers and passing lights can still flicker.</p>
+        <p class="warn" id="strobeWarn" hidden>Full strobe can trigger seizures in people with photosensitive epilepsy. Warn your viewers.</p>
+        <label>Reaction to the beat <output id="intensityOut">100%</output>
+          <input type="range" id="intensity" min="0" max="1.5" step="0.05" value="1"></label>
+        <label class="drop" id="stillsDrop"><input type="file" id="stills" accept="image/*" multiple><span>Add your own images to cut in (cover art, photos)</span></label>
+        <label>Edit number<input type="number" id="seed" min="1" max="999999" value="1"></label>
+        <p class="note">The same number always gives the same edit. Change it for different shots and cuts.</p>
+      </details>
+
+      <div class="go">
+        <p class="error" id="formError" role="alert" hidden></p>
+        <button class="primary" id="submit" type="submit">Render video</button>
       </div>
-      <div class="tagline">AI-driven visuals synced to every beat drop &amp; tempo shift</div>
-    </header>
+    </form>
 
-    <!-- Main input card -->
-    <main class="input-card">
-      <div class="card-title">Create Music Visuals</div>
-
-      <form id="vizForm" class="form-grid">
-        <!-- URL -->
-        <div class="field">
-          <label for="url">Audio Link</label>
-          <div class="url-wrapper">
-            <select id="sourceSelect" class="source-select">
-              <option value="youtube">YouTube</option>
-              <option value="soundcloud">SoundCloud</option>
-              <option value="spotify">Spotify (metadata only)</option>
-            </select>
-            <input
-              type="url"
-              id="url"
-              name="url"
-              placeholder="https://youtube.com/watch?v=..."
-              required
-              autocomplete="url"
-            />
-          </div>
-          <p class="field-hint">YouTube &amp; SoundCloud: full audio download &amp; visual analysis. Spotify: theme metadata only.</p>
-        </div>
-
-        <!-- Theme -->
-        <div class="field theme-field">
-          <label for="theme">Visual Theme</label>
-          <div class="theme-input-row">
-            <input
-              type="text"
-              id="theme"
-              name="theme"
-              placeholder="e.g. cosmic space, neon cyberpunk, ocean deep..."
-              value="cosmic-space"
-              list="themeSuggestions"
-            />
-            <datalist id="themeSuggestions">
-              <option value="cosmic-space">
-              <option value="neon-cyberpunk">
-              <option value="ocean-deep">
-              <option value="firestorm">
-              <option value="geometric-minimal">
-              <option value="vaporwave">
-              <option value="nature-forest">
-              <option value="dark-gothic">
-              <option value="retro-80s">
-              <option value="abstract-particles">
-              <option value="anime-style">
-              <option value="photo-realistic">
-            </datalist>
-            <button type="button" id="themePaletteBtn" class="palette-btn" title="Browse theme presets">
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5"/>
-                <circle cx="5" cy="6" r="1.5" fill="currentColor"/>
-                <circle cx="10" cy="5" r="1.5" fill="currentColor"/>
-                <circle cx="7" cy="11" r="1.5" fill="currentColor"/>
-              </svg>
-            </button>
-          </div>
-          <p class="field-hint">Type any mood, color, or style — the AI interprets it into a visual palette.</p>
-        </div>
-
-        <!-- Resolution + FPS -->
-        <div class="field">
-          <label for="resolution">Resolution</label>
-          <select id="resolution" name="resolution">
-            <option value="1080p">1080p (1920×1080)</option>
-            <option value="1440p">1440p (2560×1440)</option>
-            <option value="4K">4K (3840×2160)</option>
-          </select>
-        </div>
-
-        <div class="field">
-          <label for="fps">Frame Rate</label>
-          <select id="fps" name="fps">
-            <option value="30">30 fps</option>
-            <option value="60" selected>60 fps (smooth)</option>
-          </select>
-        </div>
-
-        <!-- Submit -->
-        <div class="submit-row">
-          <button type="submit" id="submitBtn" class="btn-primary">
-            <span class="btn-icon">✦</span>
-            <span class="btn-text">Generate Visuals</span>
-          </button>
-        </div>
-      </form>
-    </main>
-
-    <!-- Theme palette picker modal -->
-    <div id="themeModal" class="modal hidden">
-      <div class="modal-backdrop"></div>
-      <div class="modal-content">
-        <div class="modal-header">
-          <h3>Choose a Theme</h3>
-          <button class="modal-close" id="modalClose">&times;</button>
-        </div>
-        <div class="theme-grid" id="themeGrid"></div>
+    <section class="stage" aria-label="Preview">
+      <div class="monitor" id="monitor">
+        <img id="still" alt="">
+        <video id="video" controls playsinline hidden></video>
+        <span class="tag" id="tag" hidden></span>
       </div>
-    </div>
-
-    <!-- Status / progress -->
-    <section id="statusSection" class="status-section hidden">
-      <div class="status-card">
-        <div class="status-header">
-          <div class="status-id" id="statusId"></div>
-          <div class="status-badge" id="statusBadge">queued</div>
+      <div class="status" id="status" hidden>
+        <div class="status-line"><strong id="message" aria-live="polite"></strong><span id="eta"></span></div>
+        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="bar"><i></i></div>
+        <div class="actions">
+          <button type="button" id="cancel">Cancel</button>
+          <a class="primary" id="download" hidden>Download MP4</a>
+          <button type="button" id="again" hidden>Render a different edit</button>
         </div>
-        <div class="status-message" id="statusMessage">Waiting...</div>
-        <div class="progress-track">
-          <div class="progress-fill" id="progressFill"></div>
-        </div>
-        <div class="progress-label">
-          <span id="progressPercent">0%</span>
-          <span id="progressSub"></span>
-        </div>
-        <!-- AI Keyframe prompts panel -->
-        <div id="aiPromptSection" class="ai-prompt-section" style="display:none;">
-          <div class="ai-prompt-section-header">
-            <span class="ai-prompt-label"><span class="ai-icon">🤖</span> AI Keyframes</span>
-            <span class="ai-prompt-count" id="aiPromptCount"></span>
-          </div>
-          <div class="ai-prompt-list" id="aiPromptList"></div>
-          <div class="ai-prompt-hint">
-            AI-generated images are composited at each beat drop — full-frame visuals
-            that flash in, hold, then crossfade back to the procedural animation.
-          </div>
-        </div>
-        <div class="status-actions" id="statusActions" style="display:none;">
-          <a id="downloadBtn" href="#" class="btn-secondary" download>
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-              <path d="M8 2v10M4 8l4 4 4-4M2 12h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            Download Video
-          </a>
-          <button id="newBtn" class="btn-secondary">New Visual</button>
-        </div>
+      </div>
+      <div class="caption" id="caption"><h1 id="worldName"></h1><p id="worldDesc"></p></div>
+      <div id="board" hidden>
+        <div class="sections" id="sections"></div>
+        <ol class="shots" id="shots"></ol>
+        <details id="promptsBox" hidden>
+          <summary>Image prompts for each drop</summary>
+          <p class="note">Use these in any image generator, then add the results under “Look, camera and images”.</p>
+          <ul id="prompts"></ul>
+        </details>
       </div>
     </section>
-
-    <!-- Feature showcase -->
-    <section class="features">
-      <div class="features-grid">
-        <div class="feature">
-          <div class="feature-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 2L15 9L22 9L16 14L18 21L12 17L6 21L8 14L2 9L9 9Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
-          </div>
-          <h3>Beat Detection</h3>
-          <p>AI detects every kick, snare, and drop — visuals pulse, burst, and explode on the beat.</p>
-        </div>
-        <div class="feature">
-          <div class="feature-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M3 12h2l2-5 3 9 3-9 2 5h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </div>
-          <h3>Tempo Awareness</h3>
-          <p>Tempo changes trigger visual transitions — faster sections ramp up energy, slow sections breathe.</p>
-        </div>
-        <div class="feature">
-          <div class="feature-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5"/><path d="M12 8v4l3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          </div>
-          <h3>Spectral Bands</h3>
-          <p>Bass, mids, and highs each drive different visual layers — deep bass makes particles surge.</p>
-        </div>
-        <div class="feature">
-          <div class="feature-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="2" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/><circle cx="16" cy="8" r="1.5" fill="currentColor"/><circle cx="8" cy="16" r="1.5" fill="currentColor"/><circle cx="16" cy="16" r="1.5" fill="currentColor"/></svg>
-          </div>
-          <h3>1080p &amp; UP</h3>
-          <p>Render at 1080p, 1440p, or 4K at 60fps — ready for screens big and small.</p>
-        </div>
-        <div class="feature">
-          <div class="feature-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 3c-4 0-7 3-7 7s3 7 7 7 7-3 7-7-3-7-7-7z" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          </div>
-          <h3>Theme Prompts</h3>
-          <p>Type any theme — "cosmic space", "neon cyberpunk", "ocean deep" — and the AI builds a matching visual universe.</p>
-        </div>
-        <div class="feature">
-          <div class="feature-icon">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="2" y="4" width="20" height="16" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M6 8h2v8H6zM10 8h6v4h-6zM18 8h2v8h-2z" stroke="currentColor" stroke-width="1.5"/></svg>
-          </div>
-          <h3>YouTube · SoundCloud</h3>
-          <p>Paste any public YouTube or SoundCloud link — audio is downloaded, analyzed, and turned into visuals.</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Footer -->
-    <footer>
-      <p>Audio Visualizer AI &mdash; built with librosa, OpenCV &amp; FFmpeg.</p>
-      <p class="footer-note">Spotify links extract metadata only — audio analysis requires YouTube or SoundCloud.</p>
-    </footer>
-  </div>
-
+  </main>
   <script src="/static/app.js"></script>
 </body>
 </html>

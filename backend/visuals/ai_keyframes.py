@@ -22,8 +22,7 @@ from typing import List, Dict, Optional
 from dataclasses import dataclass, field
 import math
 
-# Import theme presets from visual engine
-from .visual_engine import THEME_PRESETS
+from .themes import THEME_PRESETS
 
 
 # ─── Data classes ────────────────────────────────────────────────────────────
@@ -58,6 +57,23 @@ class PromptGenerator:
             "Astral plane with {colors} ethereal light rays piercing through cosmic dust, "
             "a powerful energy surge at the center, {intensity} luminous particles, "
             "surreal cosmic artwork, rich detail",
+        ],
+        "black-hole": [
+            "A supermassive black hole with a {colors} accretion disk, gravitationally lensed starlight, "
+            "{intensity} glow, 70mm IMAX film still, photorealistic, vast scale",
+            "Lone spacecraft silhouetted against a {colors} event horizon, {intensity} light wrapping the frame, "
+            "anamorphic lens, cinematic science fiction",
+        ],
+        "night-race": [
+            "Low-angle tracking shot of a supercar on a wet night circuit, {colors} light trails, sparks under the floor, "
+            "{intensity} motion blur, anamorphic lens flare, film still",
+            "Two race cars side by side under {colors} neon gantries, spray hanging in the air, {intensity} speed, "
+            "85mm, shallow depth of field, cinematic grade",
+        ],
+        "rave-laser": [
+            "Warehouse rave from the crowd, hands raised against {colors} lasers and haze, {intensity} strobe, "
+            "35mm film grain, documentary photography",
+            "DJ silhouetted in front of a giant LED wall, {colors} beams cutting through smoke, {intensity} energy, wide shot",
         ],
         "neon-cyberpunk": [
             "Neon-lit cyberpunk city at night, {colors} neon signs reflecting on wet streets, "
@@ -325,7 +341,7 @@ class ImageProvider:
     def generate(self, prompt: str, output_path: Path, width: int = 1920, height: int = 1080) -> Path:
         raise NotImplementedError
 
-    def generate_batch(self, keypoints: List[Keyframe], output_dir: Path,
+    def generate_batch(self, keyframes: List[Keyframe], output_dir: Path,
                        width: int = 1920, height: int = 1080) -> List[Path]:
         paths = []
         for i, kf in enumerate(keyframes):

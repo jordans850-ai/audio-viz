@@ -1,13 +1,13 @@
-fastapi>=0.162.0
-uvicorn[standard]>=0.54.0
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
 python-multipart>=0.0.9
 librosa>=0.10.0
+numba>=0.59.0
 numpy>=1.24.0
 opencv-python-headless>=4.8.0
 Pillow>=10.0.0
+imageio-ffmpeg>=0.5.0
 yt-dlp>=2024.0.0
 scipy>=1.10.0
 jinja2>=3.0.0
-pydantic>=2.0.0
-httpx>=0.25.0
 matplotlib>=3.7.0
